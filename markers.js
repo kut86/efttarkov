@@ -41,6 +41,65 @@ function wasDrag(e) {
   return downPos && Math.hypot(e.clientX - downPos.x, e.clientY - downPos.y) > 6;
 }
 
+/* ── Нажатие пальцем по метке ──
+   Браузер присылает «нажатие» только если палец за время касания сместился меньше ~8px, и только если палец
+   остался на самой метке. Маленькие значки (при отдалении ~20px) и дрожащий палец — отсюда «метка подсветилась,
+   но не открылась, со 2–3 раза открывается». Поэтому тап пальцем определяем сами, с запасом:
+   сдвиг до TAP_MOVE px, промах мимо значка до HIT_R px (берётся ближайшая метка). Мышь работает как раньше. */
+const TAP_MOVE = 16, TAP_TIME = 500, HIT_R = 22;
+let lastTapAt = -1e9;
+let tapGhost = false;          // ждём «хвост» нажатия (click), который браузер пришлёт после нашего тапа
+const activePtr = new Set();
+let tapState = null;
+
+function markerAt(e) {
+  const direct = e.target.closest && e.target.closest(".marker");
+  if (direct) return direct.dataset.id;
+  let best = null, bd = HIT_R;
+  mapEl.querySelectorAll(".marker").forEach(m => {
+    const r = (m.querySelector(".marker-icon") || m).getBoundingClientRect();
+    const d = Math.hypot(e.clientX - (r.left + r.width / 2), e.clientY - (r.top + r.height / 2));
+    if (d < bd) { bd = d; best = m.dataset.id; }
+  });
+  return best;
+}
+
+document.addEventListener("pointerdown", e => {
+  if (e.pointerType === "mouse") return;
+  activePtr.add(e.pointerId);
+  if (activePtr.size > 1 || !mapWrapper.contains(e.target)) { tapState = null; return; }   // второй палец / не карта — не тап
+  tapState = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), marker: markerAt(e) };
+}, true);
+
+document.addEventListener("pointermove", e => {
+  if (tapState && e.pointerId === tapState.id && Math.hypot(e.clientX - tapState.x, e.clientY - tapState.y) > TAP_MOVE) tapState = null;   // сдвинул карту
+}, true);
+
+document.addEventListener("pointerup", e => {
+  activePtr.delete(e.pointerId);
+  const t = tapState;
+  if (!t || e.pointerId !== t.id) return;
+  tapState = null;
+  if (!t.marker || state.addMode) return;
+  if (performance.now() - t.t > TAP_TIME) return;                                       // долгое нажатие — не тап
+  if (Math.hypot(e.clientX - t.x, e.clientY - t.y) > TAP_MOVE) return;
+  lastTapAt = performance.now();
+  tapGhost = true;
+  setTimeout(() => { tapGhost = false; }, 350);
+  activateMarker(t.marker);
+}, true);
+
+/* После тапа окно метки уже открыто и стоит под пальцем — браузерный click попал бы в затемнение и сразу закрыл окно. Глотаем его. */
+document.addEventListener("click", e => {
+  if (!tapGhost) return;
+  tapGhost = false;
+  downPos = null;
+  e.stopImmediatePropagation();
+  e.preventDefault();
+}, true);
+
+document.addEventListener("pointercancel", e => { activePtr.delete(e.pointerId); tapState = null; }, true);
+
 /* ── Firebase подписка ── */
 export function subscribe() {
   if (state.offFn) { state.offFn(); state.offFn = null; }
@@ -196,15 +255,21 @@ export function createMarker(id, m) {
   div.addEventListener("click", e => {
     e.stopPropagation();
     if (state.addMode || wasDrag(e)) return;
-    const cur = state.allMarkers[id] || m;
-    /* Игрок: значок дома сразу открывает план дома. Админ: окно метки (там же кнопка «Войти в дом») */
-    if (cur.houseId && !state.isAdmin && state.enterHouse) {
-      state.enterHouse(cur.houseId, id);
-      return;
-    }
-    openModal(id, cur);
+    if (performance.now() - lastTapAt < 700) return;      // это же нажатие уже обработано как «тап пальцем»
+    activateMarker(id);
   });
   return div;
+}
+
+/* Открыть метку: игрок на значке дома сразу попадает в дом, админ видит окно метки (там же кнопка «Войти в дом») */
+export function activateMarker(id) {
+  const cur = state.allMarkers[id];
+  if (!cur) return;
+  if (cur.houseId && !state.isAdmin && state.enterHouse) {
+    state.enterHouse(cur.houseId, id);
+    return;
+  }
+  openModal(id, cur);
 }
 
 /* ── Режим добавления (только админ) ── */
